@@ -87,3 +87,32 @@ fn test_s03_cbf_braking_distance_shield() {
     );
     assert!(safe_vel >= 0.0);
 }
+
+#[test]
+fn test_s03_cbf_fractional_velocity_bisection() {
+    let filter = CbfSafetyFilter::new();
+
+    // Available distance d = 1.5 => exact root (-3 + sqrt(21)) / 2 ~= 0.7912878
+    let res = filter.evaluate_safe_velocity(5.0, 1.5, 6.5);
+    assert!(res.is_ok(), "Fractional evaluation must succeed");
+    let safe_vel = res.unwrap_or(0.0);
+    assert!(
+        safe_vel > 0.79 && safe_vel < 0.80,
+        "Expected fractional safe velocity ~0.791, got {safe_vel}"
+    );
+    let projected = 5.0 + safe_vel + (safe_vel * (safe_vel + 1.0)) * 0.5;
+    assert!(
+        projected <= 6.5,
+        "Bisection lower bound must never violate the braking barrier"
+    );
+
+    // Sub-unit candidate already within barrier passes through unmodified
+    let pass_res = filter.evaluate_safe_velocity(0.0, 1.5, 10.0);
+    assert!(pass_res.is_ok());
+    assert!((pass_res.unwrap_or(0.0) - 1.5).abs() < f32::EPSILON);
+
+    // At or past obstacle clamps to 0.0
+    let zero_res = filter.evaluate_safe_velocity(7.0, 1.5, 7.0);
+    assert!(zero_res.is_ok());
+    assert!(zero_res.unwrap_or(1.0).abs() < f32::EPSILON);
+}

@@ -5,8 +5,68 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::cell::Cell;
+use core::marker::PhantomData;
+use core::mem::{align_of, size_of};
+use core::sync::atomic::{fence, AtomicU16, AtomicU32, AtomicU64, Ordering};
 pub use vrka_abi::{ActionChunkSlot, ShmSlotHeader, VrkaError, CACHE_LINE_BYTES};
+
+const _: () = {
+    assert!(size_of::<u64>() == size_of::<AtomicU64>());
+    assert!(align_of::<u64>() == align_of::<AtomicU64>());
+    assert!(size_of::<u32>() == size_of::<AtomicU32>());
+    assert!(align_of::<u32>() == align_of::<AtomicU32>());
+    assert!(size_of::<f32>() == size_of::<AtomicU32>());
+    assert!(align_of::<f32>() == align_of::<AtomicU32>());
+    assert!(size_of::<u16>() == size_of::<AtomicU16>());
+    assert!(align_of::<u16>() == align_of::<AtomicU16>());
+};
+
+/// Stores payload fields using `Ordering::Relaxed` atomic writes.
+///
+/// # Safety
+/// Caller must hold exclusive writer ownership over `slot` and bracket this call with
+/// Seqlock odd/even sequence updates and `Ordering::Release` fences.
+unsafe fn store_payload_relaxed(slot: *mut ActionChunkSlot, chunk: &ActionChunkSlot) {
+    // SAFETY: Each field pointer is derived from a valid, 64-byte-aligned `ActionChunkSlot`
+    // (`#[repr(C, align(64))]`) and cast to an atomic of identical size and alignment (asserted above).
+    unsafe {
+        (*core::ptr::addr_of_mut!((*slot).header.epoch).cast::<AtomicU64>())
+            .store(chunk.header.epoch, Ordering::Relaxed);
+        (*core::ptr::addr_of_mut!((*slot).header.timestamp_ns).cast::<AtomicU64>())
+            .store(chunk.header.timestamp_ns, Ordering::Relaxed);
+        (*core::ptr::addr_of_mut!((*slot).header.flags).cast::<AtomicU32>())
+            .store(chunk.header.flags, Ordering::Relaxed);
+        (*core::ptr::addr_of_mut!((*slot).chunk_ttl).cast::<AtomicU16>())
+            .store(chunk.chunk_ttl, Ordering::Relaxed);
+        (*core::ptr::addr_of_mut!((*slot).cmd_vel).cast::<AtomicU32>())
+            .store(chunk.cmd_vel.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Loads payload fields using `Ordering::Relaxed` atomic reads.
+///
+/// # Safety
+/// Caller must bracket this call with `Ordering::Acquire` sequence load and fence checks and
+/// discard `out` if the sequence number changed.
+unsafe fn load_payload_relaxed(slot: *const ActionChunkSlot, out: &mut ActionChunkSlot) {
+    // SAFETY: Each field pointer is derived from a valid, 64-byte-aligned `ActionChunkSlot`
+    // (`#[repr(C, align(64))]`) and cast to an atomic of identical size and alignment (asserted above).
+    unsafe {
+        out.header.epoch = (*core::ptr::addr_of!((*slot).header.epoch).cast::<AtomicU64>())
+            .load(Ordering::Relaxed);
+        out.header.timestamp_ns = (*core::ptr::addr_of!((*slot).header.timestamp_ns)
+            .cast::<AtomicU64>())
+        .load(Ordering::Relaxed);
+        out.header.flags = (*core::ptr::addr_of!((*slot).header.flags).cast::<AtomicU32>())
+            .load(Ordering::Relaxed);
+        out.chunk_ttl =
+            (*core::ptr::addr_of!((*slot).chunk_ttl).cast::<AtomicU16>()).load(Ordering::Relaxed);
+        out.cmd_vel = f32::from_bits(
+            (*core::ptr::addr_of!((*slot).cmd_vel).cast::<AtomicU32>()).load(Ordering::Relaxed),
+        );
+    }
+}
 
 /// Configuration descriptor for a shared-memory region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,18 +84,35 @@ impl ShmRegionDescriptor {
 }
 
 /// Single-writer Seqlock IPC channel.
+///
+/// # Single-Writer Contract
+/// The Seqlock protocol strictly requires a single exclusive writer for a given
+/// [`ActionChunkSlot`]. Within a single process, this is enforced by exclusive `&'a mut`
+/// borrowing and `!Sync` ownership (`PhantomData<Cell<()>>`). Across OS processes sharing an
+/// `mmap`-backed region, the caller must guarantee that at most one process constructs a
+/// [`SeqlockWriter`] over the underlying slot at any time.
 pub struct SeqlockWriter<'a> {
     slot: &'a mut ActionChunkSlot,
+    _not_sync: PhantomData<Cell<()>>,
 }
 
 impl<'a> SeqlockWriter<'a> {
-    /// Creates a writer wrapping a mutable action chunk slot.
+    /// Creates a writer wrapping an exclusively borrowed action chunk slot.
+    ///
+    /// Callers mapping shared memory across processes must ensure no other process holds a
+    /// concurrent writer to the same slot.
     #[must_use]
     pub fn new(slot: &'a mut ActionChunkSlot) -> Self {
-        Self { slot }
+        Self {
+            slot,
+            _not_sync: PhantomData,
+        }
     }
 
     /// Writes an action chunk into the shared memory slot.
+    ///
+    /// Requires exclusive `&mut self` access; concurrent writers to the same underlying shared
+    /// memory slot are undefined behavior for the Seqlock protocol.
     ///
     /// # Errors
     /// Returns [`VrkaError::InvalidVelocity`] if chunk is invalid.
@@ -44,22 +121,23 @@ impl<'a> SeqlockWriter<'a> {
             return Err(VrkaError::InvalidVelocity);
         }
 
-        // SAFETY: addr_of_mut produces a valid, aligned pointer to slot sequence.
-        // u64 and AtomicU64 have identical size (8 bytes) and alignment.
+        let slot_ptr = core::ptr::from_mut(self.slot);
+        // SAFETY: `slot_ptr` points to a valid, 64-byte-aligned `ActionChunkSlot`; `u64` and
+        // `AtomicU64` have identical size and alignment (statically asserted above).
         let seq_atomic =
-            unsafe { &*(core::ptr::addr_of_mut!(self.slot.header.sequence).cast::<AtomicU64>()) };
+            unsafe { &*(core::ptr::addr_of_mut!((*slot_ptr).header.sequence).cast::<AtomicU64>()) };
 
-        // WriteBegin: increment sequence to an odd value
-        seq_atomic.fetch_add(1, Ordering::Release);
+        // WriteBegin: publish odd sequence number before payload stores.
+        let seq = seq_atomic.load(Ordering::Relaxed);
+        seq_atomic.store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
 
-        self.slot.header.epoch = chunk.header.epoch;
-        self.slot.header.timestamp_ns = chunk.header.timestamp_ns;
-        self.slot.header.flags = chunk.header.flags;
-        self.slot.chunk_ttl = chunk.chunk_ttl;
-        self.slot.cmd_vel = chunk.cmd_vel;
+        // SAFETY: Exclusive writer ownership holds and sequence is odd behind a Release fence.
+        unsafe { store_payload_relaxed(slot_ptr, chunk) };
 
-        // WriteCommit: increment sequence to an even value
-        seq_atomic.fetch_add(1, Ordering::Release);
+        // WriteCommit: flush payload stores before publishing even sequence number.
+        fence(Ordering::Release);
+        seq_atomic.store(seq.wrapping_add(2), Ordering::Relaxed);
 
         Ok(())
     }
@@ -82,10 +160,11 @@ impl<'a> SeqlockReader<'a> {
     /// # Errors
     /// Returns [`VrkaError::TornRead`] on sequence mismatch or odd sequence, or [`VrkaError::InvalidTtl`].
     pub fn read_chunk(&self, out: &mut ActionChunkSlot) -> Result<(), VrkaError> {
-        // SAFETY: addr_of produces a valid, aligned pointer to slot sequence.
-        // u64 and AtomicU64 have identical size (8 bytes) and alignment.
+        let slot_ptr = core::ptr::from_ref(self.slot);
+        // SAFETY: `slot_ptr` points to a valid, 64-byte-aligned `ActionChunkSlot`; `u64` and
+        // `AtomicU64` have identical size and alignment (statically asserted above).
         let seq_atomic =
-            unsafe { &*(core::ptr::addr_of!(self.slot.header.sequence).cast::<AtomicU64>()) };
+            unsafe { &*(core::ptr::addr_of!((*slot_ptr).header.sequence).cast::<AtomicU64>()) };
 
         let seq_before = seq_atomic.load(Ordering::Acquire);
         if seq_before % 2 != 0 {
@@ -93,13 +172,12 @@ impl<'a> SeqlockReader<'a> {
         }
 
         out.header.sequence = seq_before;
-        out.header.epoch = self.slot.header.epoch;
-        out.header.timestamp_ns = self.slot.header.timestamp_ns;
-        out.header.flags = self.slot.header.flags;
-        out.chunk_ttl = self.slot.chunk_ttl;
-        out.cmd_vel = self.slot.cmd_vel;
+        // SAFETY: `seq_before` was loaded with Acquire; payload reads are Relaxed atomics and
+        // will be validated by the trailing Acquire fence + `seq_after` equality check.
+        unsafe { load_payload_relaxed(slot_ptr, out) };
 
-        let seq_after = seq_atomic.load(Ordering::Acquire);
+        fence(Ordering::Acquire);
+        let seq_after = seq_atomic.load(Ordering::Relaxed);
         if seq_before != seq_after {
             return Err(VrkaError::TornRead);
         }

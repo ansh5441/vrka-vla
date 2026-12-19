@@ -125,4 +125,16 @@ fn test_s02_seqlock_boundary_rejection() {
         writer.write_chunk(&nan_chunk).is_err(),
         "Writer must reject NaN"
     );
+
+    let mut odd_slot = ActionChunkSlot::new_zeroed();
+    odd_slot.header.sequence = 1;
+    odd_slot.chunk_ttl = 3;
+    odd_slot.cmd_vel = 1.0;
+    let reader = SeqlockReader::new(&odd_slot);
+    let mut out = ActionChunkSlot::new_zeroed();
+    assert_eq!(
+        reader.read_chunk(&mut out),
+        Err(vrka_abi::VrkaError::TornRead),
+        "Reader must reject odd sequence as torn read"
+    );
 }

@@ -63,6 +63,28 @@ impl Default for RtSpine {
     }
 }
 
+/// Computes the next `(ttl, mode)` pair when no fresh valid action chunk arrives on a tick.
+#[must_use]
+const fn eval_ttl_decay(ttl: u16) -> (u16, CtrlMode) {
+    if ttl > 2 {
+        (ttl - 1, CtrlMode::Nominal)
+    } else if ttl == 2 {
+        (1, CtrlMode::DecelFallback)
+    } else {
+        (0, CtrlMode::StanceLock)
+    }
+}
+
+/// Evaluates the candidate velocity for the given control mode and base velocity.
+#[must_use]
+fn eval_candidate_vel(mode: CtrlMode, base_vel: f32) -> f32 {
+    match mode {
+        CtrlMode::Nominal => base_vel,
+        CtrlMode::DecelFallback => (base_vel - 1.0).max(0.0),
+        CtrlMode::StanceLock => 0.0,
+    }
+}
+
 impl RtSpine {
     /// Creates a new spine instance in stance lock.
     #[must_use]
@@ -79,41 +101,31 @@ impl RtSpine {
     }
 
     fn next_candidate_velocity(&mut self, fresh_read: Option<&ActionChunkSlot>) -> f32 {
-        match fresh_read {
+        let (next_ttl, next_mode, base_vel) = match fresh_read {
             Some(chunk) if chunk.is_valid() => {
-                self.state.ctrl_ttl = chunk.chunk_ttl;
-                if chunk.chunk_ttl > 1 {
-                    self.state.mode = CtrlMode::Nominal;
-                    chunk.cmd_vel
+                let mode = if chunk.chunk_ttl > 1 {
+                    CtrlMode::Nominal
                 } else {
-                    self.state.mode = CtrlMode::DecelFallback;
-                    (chunk.cmd_vel - 1.0).max(0.0)
-                }
+                    CtrlMode::DecelFallback
+                };
+                (chunk.chunk_ttl, mode, chunk.cmd_vel)
             }
-            _ => match self.state.ctrl_ttl.cmp(&2) {
-                core::cmp::Ordering::Greater => {
-                    self.state.ctrl_ttl -= 1;
-                    self.state.mode = CtrlMode::Nominal;
-                    self.state.ctrl_vel
-                }
-                core::cmp::Ordering::Equal => {
-                    self.state.ctrl_ttl = 1;
-                    self.state.mode = CtrlMode::DecelFallback;
-                    (self.state.ctrl_vel - 1.0).max(0.0)
-                }
-                core::cmp::Ordering::Less => {
-                    self.state.ctrl_ttl = 0;
-                    self.state.mode = CtrlMode::StanceLock;
-                    0.0
-                }
-            },
-        }
+            _ => {
+                let (ttl, mode) = eval_ttl_decay(self.state.ctrl_ttl);
+                (ttl, mode, self.state.ctrl_vel)
+            }
+        };
+
+        self.state.ctrl_ttl = next_ttl;
+        self.state.mode = next_mode;
+        eval_candidate_vel(next_mode, base_vel)
     }
 
     /// Steps the 500 Hz control loop for a single tick.
     ///
     /// # Errors
-    /// Returns [`VrkaError::SafetyViolation`] if state bounds are invalid.
+    /// Returns [`VrkaError::SafetyViolation`] and forces [`CtrlMode::StanceLock`] if the CBF
+    /// safety shield rejects the state or candidate velocity.
     pub fn step_tick(
         &mut self,
         now_ns: u64,
@@ -125,14 +137,19 @@ impl RtSpine {
             self.state.ctrl_vel = 0.0;
         } else {
             let filter = CbfSafetyFilter::new();
-            self.state.ctrl_vel = filter
-                .evaluate_safe_velocity(
-                    self.state.robot_pos,
-                    v_cand,
-                    self.state.effective_obstacle_pos,
-                )
-                .unwrap_or(0.0);
-            self.state.robot_pos += self.state.ctrl_vel;
+            if let Ok(safe_vel) = filter.evaluate_safe_velocity(
+                self.state.robot_pos,
+                v_cand,
+                self.state.effective_obstacle_pos,
+            ) {
+                self.state.ctrl_vel = safe_vel;
+                self.state.robot_pos += self.state.ctrl_vel;
+            } else {
+                self.state.mode = CtrlMode::StanceLock;
+                self.state.ctrl_ttl = 0;
+                self.state.ctrl_vel = 0.0;
+                return Err(VrkaError::SafetyViolation);
+            }
         }
 
         let entry = FlightRecorderEntry {
@@ -151,5 +168,43 @@ impl RtSpine {
 
         self.state.tick += 1;
         Ok(entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_ttl_decay_transitions_nominal_decel_stance_lock() {
+        assert_eq!(eval_ttl_decay(4), (3, CtrlMode::Nominal));
+        assert_eq!(eval_ttl_decay(3), (2, CtrlMode::Nominal));
+        assert_eq!(eval_ttl_decay(2), (1, CtrlMode::DecelFallback));
+        assert_eq!(eval_ttl_decay(1), (0, CtrlMode::StanceLock));
+        assert_eq!(eval_ttl_decay(0), (0, CtrlMode::StanceLock));
+    }
+
+    #[test]
+    fn eval_candidate_vel_clamps_non_negative() {
+        assert!((eval_candidate_vel(CtrlMode::Nominal, 2.5) - 2.5).abs() < f32::EPSILON);
+        assert!((eval_candidate_vel(CtrlMode::DecelFallback, 2.5) - 1.5).abs() < f32::EPSILON);
+        assert!(eval_candidate_vel(CtrlMode::DecelFallback, 0.5).abs() < f32::EPSILON);
+        assert!(eval_candidate_vel(CtrlMode::StanceLock, 2.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn step_tick_fails_closed_to_stance_lock_on_cbf_error() {
+        let mut spine = RtSpine::new();
+        spine.state.robot_pos = f32::NAN;
+
+        let mut chunk = ActionChunkSlot::new_zeroed();
+        chunk.chunk_ttl = 3;
+        chunk.cmd_vel = 1.0;
+
+        let res = spine.step_tick(1_000_000_000, Some(&chunk));
+        assert_eq!(res, Err(VrkaError::SafetyViolation));
+        assert_eq!(spine.state().mode, CtrlMode::StanceLock);
+        assert_eq!(spine.state().ctrl_ttl, 0);
+        assert!(spine.state().ctrl_vel.abs() < f32::EPSILON);
     }
 }

@@ -71,19 +71,28 @@ pub struct PeerLeaseAggregator {
 
 impl Default for PeerLeaseAggregator {
     fn default() -> Self {
-        Self::new(DEFAULT_THREAT_POS)
+        Self {
+            active_peer_pos: DEFAULT_THREAT_POS,
+            active_peer_lease_ttl: 0,
+            static_threat_pos: DEFAULT_THREAT_POS,
+        }
     }
 }
 
 impl PeerLeaseAggregator {
     /// Creates a new aggregator with the specified static threat boundary.
-    #[must_use]
-    pub const fn new(static_threat_pos: f32) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns [`VrkaError::InvalidVelocity`] if `static_threat_pos` is non-finite or negative.
+    pub fn new(static_threat_pos: f32) -> Result<Self, VrkaError> {
+        if !static_threat_pos.is_finite() || static_threat_pos < 0.0 {
+            return Err(VrkaError::InvalidVelocity);
+        }
+        Ok(Self {
             active_peer_pos: static_threat_pos,
             active_peer_lease_ttl: 0,
             static_threat_pos,
-        }
+        })
     }
 
     /// Evaluates `EffectiveObstaclePos` in accordance with ADR 005.
